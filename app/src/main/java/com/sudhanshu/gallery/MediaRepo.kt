@@ -1,6 +1,7 @@
 package com.sudhanshu.gallery
 
 import android.content.ContentResolver
+import android.content.ContentUris
 import android.content.Context
 import android.content.IntentSender
 import android.net.Uri
@@ -13,65 +14,85 @@ data class Img(
     val name: String,
     val album: String,
     val taken: Long,
-    val size: Long
-)
+    val added: Long,
+    val size: Long,
+    val width: Int,
+    val height: Int,
+    val isVideo: Boolean,
+    val duration: Long
+) {
+    /** Unique across images and videos. */
+    val key: String get() = (if (isVideo) "v" else "i") + id
+}
 
 object MediaRepo {
 
-    /** Loads every image on the device (all folders, SD card, WhatsApp, Downloads...). */
-    fun load(ctx: Context, trashed: Boolean): List<Img> {
-        val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
-        val projection = arrayOf(
-            MediaStore.Images.Media._ID,
-            MediaStore.Images.Media.DISPLAY_NAME,
-            MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
-            MediaStore.Images.Media.DATE_TAKEN,
-            MediaStore.Images.Media.DATE_ADDED,
-            MediaStore.Images.Media.SIZE
+    /** Every image AND video on the device (all folders / SD card), newest first. */
+    fun load(ctx: Context, trashed: Boolean): List<Img> =
+        (query(ctx, false, trashed) + query(ctx, true, trashed)).sortedByDescending { it.added }
+
+    private fun query(ctx: Context, video: Boolean, trashed: Boolean): List<Img> {
+        val collection = if (video)
+            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
+        else
+            MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
+
+        val cols = mutableListOf(
+            MediaStore.MediaColumns._ID,
+            MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.BUCKET_DISPLAY_NAME,
+            MediaStore.MediaColumns.DATE_TAKEN,
+            MediaStore.MediaColumns.DATE_ADDED,
+            MediaStore.MediaColumns.SIZE,
+            MediaStore.MediaColumns.WIDTH,
+            MediaStore.MediaColumns.HEIGHT
         )
+        if (video) cols += MediaStore.MediaColumns.DURATION
+
         val args = Bundle().apply {
             putInt(
                 MediaStore.QUERY_ARG_MATCH_TRASHED,
                 if (trashed) MediaStore.MATCH_ONLY else MediaStore.MATCH_EXCLUDE
             )
-            putStringArray(
-                ContentResolver.QUERY_ARG_SORT_COLUMNS,
-                arrayOf(MediaStore.Images.Media.DATE_ADDED)
-            )
-            putInt(
-                ContentResolver.QUERY_ARG_SORT_DIRECTION,
-                ContentResolver.QUERY_SORT_DIRECTION_DESCENDING
-            )
         }
         val out = ArrayList<Img>()
-        ctx.contentResolver.query(collection, projection, args, null)?.use { c ->
-            val iId = c.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
-            val iName = c.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
-            val iBucket = c.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
-            val iTaken = c.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_TAKEN)
-            val iAdded = c.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
-            val iSize = c.getColumnIndexOrThrow(MediaStore.Images.Media.SIZE)
+        ctx.contentResolver.query(collection, cols.toTypedArray(), args, null)?.use { c ->
+            val iId = c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+            val iName = c.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
+            val iBucket = c.getColumnIndexOrThrow(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
+            val iTaken = c.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_TAKEN)
+            val iAdded = c.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_ADDED)
+            val iSize = c.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
+            val iW = c.getColumnIndexOrThrow(MediaStore.MediaColumns.WIDTH)
+            val iH = c.getColumnIndexOrThrow(MediaStore.MediaColumns.HEIGHT)
+            val iDur = if (video) c.getColumnIndexOrThrow(MediaStore.MediaColumns.DURATION) else -1
             while (c.moveToNext()) {
                 val id = c.getLong(iId)
-                val taken = c.getLong(iTaken).takeIf { it > 0 } ?: (c.getLong(iAdded) * 1000)
+                val added = c.getLong(iAdded)
+                val taken = c.getLong(iTaken).takeIf { it > 0 } ?: (added * 1000)
                 out += Img(
                     id = id,
-                    uri = android.content.ContentUris.withAppendedId(collection, id),
-                    name = c.getString(iName) ?: "image",
+                    uri = ContentUris.withAppendedId(collection, id),
+                    name = c.getString(iName) ?: if (video) "video" else "image",
                     album = c.getString(iBucket) ?: "Other",
                     taken = taken,
-                    size = c.getLong(iSize)
+                    added = added,
+                    size = c.getLong(iSize),
+                    width = c.getInt(iW),
+                    height = c.getInt(iH),
+                    isVideo = video,
+                    duration = if (iDur >= 0) c.getLong(iDur) else 0L
                 )
             }
         }
         return out
     }
 
-    /** Temporary delete: moves to the system Recycle bin (kept ~30 days) or restores. */
+    /** Temporary delete: system Recycle bin (~30 days) / restore. */
     fun trash(ctx: Context, uris: List<Uri>, toTrash: Boolean): IntentSender =
         MediaStore.createTrashRequest(ctx.contentResolver, uris, toTrash).intentSender
 
-    /** Permanent delete: removes the file from storage for good. */
+    /** Permanent delete. */
     fun deleteForever(ctx: Context, uris: List<Uri>): IntentSender =
         MediaStore.createDeleteRequest(ctx.contentResolver, uris).intentSender
 }

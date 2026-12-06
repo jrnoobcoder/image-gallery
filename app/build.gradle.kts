@@ -13,7 +13,8 @@ android {
         minSdk = 30            // Android 11+ (needed for system Trash API)
         targetSdk = 35
         versionCode = 1
-        versionName = "1.0"
+        versionName = "2.0"
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
 
     buildTypes {
@@ -43,4 +44,5 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("io.coil-kt:coil-compose:2.7.0")
+    implementation("org.videolan.android:libvlc-all:3.6.0")
 }

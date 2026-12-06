@@ -1,10 +1,11 @@
-BUILD THE APK
-1. Install Android Studio (Koala or newer): https://developer.android.com/studio
-2. File > Open > select this GalleryApp folder. Let Gradle sync finish (first time downloads ~1 GB).
-3. Build > Build Bundle(s) / APK(s) > Build APK(s)
-4. Click "locate" -> app/build/outputs/apk/debug/app-debug.apk
-5. Copy to phone (USB / Drive / WhatsApp to self), tap it, allow "Install unknown apps", install.
-   Or: plug in phone with USB debugging and press the green Run button.
+GALLERY APP v2
+Features: photos + videos from every folder, albums, multi-select, share,
+recycle bin (temporary delete), permanent delete, image editor
+(crop, rotate/flip, adjust, filters, draw, text), VLC-powered video player
+(all formats, multi-language audio, subtitles, resize modes, speed,
+brightness/volume/seek gestures).
 
-First launch: choose "Allow" (all photos) when asked for photo access.
-Requires Android 11 or newer.
+BUILD
+Push to GitHub -> Actions tab -> "Build APK" -> download artifact gallery-apk.
+Or open in Android Studio: Build > Build APK(s).
+Requires Android 11+. Choose "Allow all" for photo/video access.

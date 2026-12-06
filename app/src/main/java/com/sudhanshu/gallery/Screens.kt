@@ -7,11 +7,14 @@ import android.content.IntentSender
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.text.format.Formatter
+import android.util.Size
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -23,8 +26,8 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -38,6 +41,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
@@ -47,11 +52,16 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.text.DateFormat
+import java.util.Date
 
 /* ------------------------------------------------------------------ */
 /* Permission gate                                                     */
@@ -60,15 +70,19 @@ import coil.request.ImageRequest
 @Composable
 fun Root(vm: GalleryViewModel) {
     val ctx = LocalContext.current
-    val perm = if (Build.VERSION.SDK_INT >= 33)
-        Manifest.permission.READ_MEDIA_IMAGES else Manifest.permission.READ_EXTERNAL_STORAGE
-    var granted by remember {
-        mutableStateOf(ContextCompat.checkSelfPermission(ctx, perm) == PackageManager.PERMISSION_GRANTED)
+    val perms = if (Build.VERSION.SDK_INT >= 33)
+        arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
+    else arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+
+    fun hasAll() = perms.all {
+        ContextCompat.checkSelfPermission(ctx, it) == PackageManager.PERMISSION_GRANTED
     }
-    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
-        granted = it
+
+    var granted by remember { mutableStateOf(hasAll()) }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        granted = hasAll()
     }
-    LaunchedEffect(Unit) { if (!granted) launcher.launch(perm) }
+    LaunchedEffect(Unit) { if (!granted) launcher.launch(perms) }
 
     if (granted) {
         LaunchedEffect(Unit) { vm.refresh() }
@@ -80,9 +94,9 @@ fun Root(vm: GalleryViewModel) {
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Text("Allow access to all photos so the gallery can show every image on your phone.")
+            Text("Allow access to all photos and videos so the gallery can show everything on your phone.")
             Spacer(Modifier.height(16.dp))
-            Button(onClick = { launcher.launch(perm) }) { Text("Grant access") }
+            Button(onClick = { launcher.launch(perms) }) { Text("Grant access") }
         }
     }
 }
@@ -95,38 +109,41 @@ fun Root(vm: GalleryViewModel) {
 @Composable
 fun GalleryApp(vm: GalleryViewModel) {
     val ctx = LocalContext.current
-    var tab by remember { mutableIntStateOf(0) }            // 0 Photos, 1 Albums, 2 Recycle bin
+    var tab by remember { mutableIntStateOf(0) }       // 0 Photos, 1 Videos, 2 Albums, 3 Bin
     var album by remember { mutableStateOf<String?>(null) }
-    var selected by remember { mutableStateOf(setOf<Long>()) }
-    var viewer by remember { mutableStateOf<Int?>(null) }
+    var selected by remember { mutableStateOf(setOf<String>()) }
+    var openKey by remember { mutableStateOf<String?>(null) }
+    var editing by remember { mutableStateOf<Img?>(null) }
+    var info by remember { mutableStateOf<Img?>(null) }
 
-    val inTrash = tab == 2
+    val inTrash = tab == 3
+    val base = if (inTrash) vm.trash else vm.items
     val source: List<Img> = when {
-        inTrash -> vm.trash
-        tab == 1 && album != null -> vm.images.filter { it.album == album }
-        else -> vm.images
+        tab == 0 -> base.filter { !it.isVideo }
+        tab == 1 -> base.filter { it.isVideo }
+        tab == 2 && album != null -> base.filter { it.album == album }
+        else -> base
     }
-    val showAlbumList = tab == 1 && album == null
+    val showAlbumList = tab == 2 && album == null
 
     val actionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
     ) {
         selected = emptySet()
-        viewer = null
+        openKey = null
         vm.refresh()
     }
     fun run(sender: IntentSender) =
         actionLauncher.launch(IntentSenderRequest.Builder(sender).build())
 
-    fun urisOf(ids: Set<Long>) = source.filter { it.id in ids }.map { it.uri }
+    fun itemsOf(keys: Set<String>) = source.filter { it.key in keys }
+    val doTrash: (List<Img>) -> Unit = { run(MediaRepo.trash(ctx, it.map { i -> i.uri }, true)) }
+    val doRestore: (List<Img>) -> Unit = { run(MediaRepo.trash(ctx, it.map { i -> i.uri }, false)) }
+    val doDelete: (List<Img>) -> Unit = { run(MediaRepo.deleteForever(ctx, it.map { i -> i.uri })) }
 
-    val doTrash: (List<Uri>) -> Unit = { run(MediaRepo.trash(ctx, it, true)) }
-    val doRestore: (List<Uri>) -> Unit = { run(MediaRepo.trash(ctx, it, false)) }
-    val doDelete: (List<Uri>) -> Unit = { run(MediaRepo.deleteForever(ctx, it)) }
-
-    BackHandler(tab == 1 && album != null) { album = null }
+    BackHandler(tab == 2 && album != null) { album = null }
     BackHandler(selected.isNotEmpty()) { selected = emptySet() }
-    BackHandler(viewer != null) { viewer = null }
+    BackHandler(openKey != null) { openKey = null }
 
     Box(Modifier.fillMaxSize()) {
         Scaffold(
@@ -138,18 +155,18 @@ fun GalleryApp(vm: GalleryViewModel) {
                             IconButton({ selected = emptySet() }) { Icon(Icons.Default.Close, "Cancel") }
                         },
                         actions = {
-                            IconButton({ selected = source.map { it.id }.toSet() }) {
+                            IconButton({ selected = source.map { it.key }.toSet() }) {
                                 Icon(Icons.Default.SelectAll, "Select all")
                             }
-                            if (!inTrash) IconButton({ share(ctx, urisOf(selected)) }) {
+                            if (!inTrash) IconButton({ share(ctx, itemsOf(selected)) }) {
                                 Icon(Icons.Default.Share, "Share")
                             }
-                            if (inTrash) IconButton({ doRestore(urisOf(selected)) }) {
+                            if (inTrash) IconButton({ doRestore(itemsOf(selected)) }) {
                                 Icon(Icons.Default.Restore, "Restore")
-                            } else IconButton({ doTrash(urisOf(selected)) }) {
+                            } else IconButton({ doTrash(itemsOf(selected)) }) {
                                 Icon(Icons.Default.Delete, "Move to recycle bin")
                             }
-                            IconButton({ doDelete(urisOf(selected)) }) {
+                            IconButton({ doDelete(itemsOf(selected)) }) {
                                 Icon(Icons.Default.DeleteForever, "Delete permanently")
                             }
                         }
@@ -158,21 +175,22 @@ fun GalleryApp(vm: GalleryViewModel) {
                     TopAppBar(
                         title = {
                             Text(
-                                when {
-                                    inTrash -> "Recycle bin"
-                                    tab == 1 -> album ?: "Albums"
-                                    else -> "Photos"
+                                when (tab) {
+                                    0 -> "Photos"
+                                    1 -> "Videos"
+                                    2 -> album ?: "Albums"
+                                    else -> "Recycle bin"
                                 }
                             )
                         },
                         navigationIcon = {
-                            if (tab == 1 && album != null) IconButton({ album = null }) {
+                            if (tab == 2 && album != null) IconButton({ album = null }) {
                                 Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back")
                             }
                         },
                         actions = {
                             if (inTrash && vm.trash.isNotEmpty()) {
-                                IconButton({ doDelete(vm.trash.map { it.uri }) }) {
+                                IconButton({ doDelete(vm.trash) }) {
                                     Icon(Icons.Default.DeleteForever, "Empty recycle bin")
                                 }
                             }
@@ -185,8 +203,10 @@ fun GalleryApp(vm: GalleryViewModel) {
                     NavigationBarItem(tab == 0, { tab = 0; selected = emptySet() },
                         { Icon(Icons.Default.PhotoLibrary, null) }, label = { Text("Photos") })
                     NavigationBarItem(tab == 1, { tab = 1; selected = emptySet() },
-                        { Icon(Icons.Default.PhotoAlbum, null) }, label = { Text("Albums") })
+                        { Icon(Icons.Default.VideoLibrary, null) }, label = { Text("Videos") })
                     NavigationBarItem(tab == 2, { tab = 2; selected = emptySet() },
+                        { Icon(Icons.Default.PhotoAlbum, null) }, label = { Text("Albums") })
+                    NavigationBarItem(tab == 3, { tab = 3; selected = emptySet() },
                         { Icon(Icons.Default.Delete, null) }, label = { Text("Bin") })
                 }
             }
@@ -200,41 +220,91 @@ fun GalleryApp(vm: GalleryViewModel) {
                     )
                 }
                 when {
-                    showAlbumList -> AlbumGrid(vm.images) { album = it }
+                    showAlbumList -> AlbumGrid(vm.items) { album = it }
                     source.isEmpty() -> Box(Modifier.fillMaxSize(), Alignment.Center) {
-                        Text(if (vm.loading) "Loading…" else if (inTrash) "Recycle bin is empty" else "No photos found")
+                        Text(
+                            if (vm.loading) "Loading…"
+                            else if (inTrash) "Recycle bin is empty"
+                            else if (tab == 1) "No videos found" else "No photos found"
+                        )
                     }
                     else -> PhotoGrid(
                         items = source,
                         selected = selected,
                         onOpen = { i ->
+                            val k = source[i].key
                             if (selected.isNotEmpty()) {
-                                val id = source[i].id
-                                selected = if (id in selected) selected - id else selected + id
-                            } else viewer = i
+                                selected = if (k in selected) selected - k else selected + k
+                            } else openKey = k
                         },
                         onLong = { i ->
-                            val id = source[i].id
-                            selected = if (id in selected) selected - id else selected + id
+                            val k = source[i].key
+                            selected = if (k in selected) selected - k else selected + k
                         }
                     )
                 }
             }
         }
 
-        val v = viewer
-        if (v != null && source.isNotEmpty()) {
-            Viewer(
-                items = source,
-                start = v,
-                inTrash = inTrash,
-                onClose = { viewer = null },
-                onShare = { share(ctx, listOf(it.uri)) },
-                onTrash = { doTrash(listOf(it.uri)) },
-                onRestore = { doRestore(listOf(it.uri)) },
-                onDelete = { doDelete(listOf(it.uri)) }
+        val opened = source.firstOrNull { it.key == openKey }
+        if (opened != null) {
+            if (opened.isVideo) {
+                val vids = source.filter { it.isVideo }
+                VideoPlayerScreen(
+                    items = vids,
+                    start = vids.indexOfFirst { it.key == opened.key }.coerceAtLeast(0),
+                    onClose = { openKey = null }
+                )
+            } else {
+                val imgs = source.filter { !it.isVideo }
+                Viewer(
+                    items = imgs,
+                    start = imgs.indexOfFirst { it.key == opened.key }.coerceAtLeast(0),
+                    inTrash = inTrash,
+                    onClose = { openKey = null },
+                    onShare = { share(ctx, listOf(it)) },
+                    onEdit = { editing = it },
+                    onInfo = { info = it },
+                    onTrash = { doTrash(listOf(it)) },
+                    onRestore = { doRestore(listOf(it)) },
+                    onDelete = { doDelete(listOf(it)) }
+                )
+            }
+        }
+
+        editing?.let { e ->
+            EditorScreen(
+                item = e,
+                onClose = { editing = null },
+                onSaved = { editing = null; vm.refresh() }
             )
         }
+    }
+
+    info?.let { i ->
+        AlertDialog(
+            onDismissRequest = { info = null },
+            confirmButton = { TextButton({ info = null }) { Text("Close") } },
+            title = { Text("Details") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    InfoRow("Name", i.name)
+                    InfoRow("Album", i.album)
+                    InfoRow("Date", DateFormat.getDateTimeInstance().format(Date(i.taken)))
+                    InfoRow("Size", Formatter.formatFileSize(ctx, i.size))
+                    if (i.width > 0) InfoRow("Resolution", "${i.width} × ${i.height}")
+                    if (i.isVideo) InfoRow("Duration", fmtTime(i.duration))
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun InfoRow(label: String, value: String) {
+    Column {
+        Text(label, style = MaterialTheme.typography.labelSmall)
+        Text(value, style = MaterialTheme.typography.bodyMedium)
     }
 }
 
@@ -245,7 +315,7 @@ fun GalleryApp(vm: GalleryViewModel) {
 @Composable
 fun PhotoGrid(
     items: List<Img>,
-    selected: Set<Long>,
+    selected: Set<String>,
     onOpen: (Int) -> Unit,
     onLong: (Int) -> Unit
 ) {
@@ -256,28 +326,60 @@ fun PhotoGrid(
         verticalArrangement = Arrangement.spacedBy(2.dp),
         modifier = Modifier.fillMaxSize()
     ) {
-        itemsIndexed(items, key = { _, it -> it.id }) { i, img ->
-            Thumb(img, img.id in selected, { onOpen(i) }, { onLong(i) })
+        itemsIndexed(items, key = { _, it -> it.key }) { i, img ->
+            Thumb(img, img.key in selected, { onOpen(i) }, { onLong(i) })
         }
+    }
+}
+
+@Composable
+fun MediaThumb(img: Img, px: Int, modifier: Modifier = Modifier) {
+    val ctx = LocalContext.current
+    if (img.isVideo) {
+        val bmp by produceState<ImageBitmap?>(null, img.uri) {
+            value = withContext(Dispatchers.IO) {
+                runCatching {
+                    ctx.contentResolver.loadThumbnail(img.uri, Size(px, px), null).asImageBitmap()
+                }.getOrNull()
+            }
+        }
+        Box(modifier.background(Color.DarkGray)) {
+            bmp?.let {
+                Image(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            }
+        }
+    } else {
+        val req = remember(img.uri) {
+            ImageRequest.Builder(ctx).data(img.uri).size(px).crossfade(true).build()
+        }
+        AsyncImage(
+            model = req, contentDescription = img.name,
+            contentScale = ContentScale.Crop, modifier = modifier
+        )
     }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun Thumb(img: Img, selected: Boolean, onClick: () -> Unit, onLong: () -> Unit) {
-    val ctx = LocalContext.current
-    val req = remember(img.uri) {
-        ImageRequest.Builder(ctx).data(img.uri).size(320).crossfade(true).build()
-    }
     Box(Modifier.aspectRatio(1f).combinedClickable(onClick = onClick, onLongClick = onLong)) {
-        AsyncImage(
-            model = req,
-            contentDescription = img.name,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxSize().then(
+        MediaThumb(
+            img, 320,
+            Modifier.fillMaxSize().then(
                 if (selected) Modifier.padding(12.dp).clip(RoundedCornerShape(8.dp)) else Modifier
             )
         )
+        if (img.isVideo) {
+            Row(
+                Modifier.align(Alignment.BottomStart).padding(4.dp)
+                    .background(Color(0x99000000), RoundedCornerShape(4.dp))
+                    .padding(horizontal = 4.dp, vertical = 1.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(Icons.Default.PlayArrow, null, tint = Color.White, modifier = Modifier.size(14.dp))
+                Text(fmtTime(img.duration), color = Color.White, fontSize = 11.sp)
+            }
+        }
         if (selected) {
             Icon(
                 Icons.Default.CheckCircle, null,
@@ -290,7 +392,6 @@ fun Thumb(img: Img, selected: Boolean, onClick: () -> Unit, onLong: () -> Unit) 
 
 @Composable
 fun AlbumGrid(all: List<Img>, onOpen: (String) -> Unit) {
-    val ctx = LocalContext.current
     val groups = remember(all) { all.groupBy { it.album }.toList().sortedBy { it.first.lowercase() } }
     LazyVerticalGrid(
         columns = GridCells.Fixed(2),
@@ -301,12 +402,9 @@ fun AlbumGrid(all: List<Img>, onOpen: (String) -> Unit) {
     ) {
         items(groups, key = { it.first }) { (name, list) ->
             Column(Modifier.clickable { onOpen(name) }) {
-                val req = remember(list.first().uri) {
-                    ImageRequest.Builder(ctx).data(list.first().uri).size(400).build()
-                }
-                AsyncImage(
-                    model = req, contentDescription = name, contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(12.dp))
+                MediaThumb(
+                    list.first(), 400,
+                    Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(12.dp))
                 )
                 Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.titleSmall,
@@ -318,10 +416,9 @@ fun AlbumGrid(all: List<Img>, onOpen: (String) -> Unit) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Full-screen viewer                                                  */
+/* Full-screen image viewer                                            */
 /* ------------------------------------------------------------------ */
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun Viewer(
     items: List<Img>,
@@ -329,6 +426,8 @@ fun Viewer(
     inTrash: Boolean,
     onClose: () -> Unit,
     onShare: (Img) -> Unit,
+    onEdit: (Img) -> Unit,
+    onInfo: (Img) -> Unit,
     onTrash: (Img) -> Unit,
     onRestore: (Img) -> Unit,
     onDelete: (Img) -> Unit
@@ -342,7 +441,7 @@ fun Viewer(
         HorizontalPager(
             state = pager,
             userScrollEnabled = !zoomed,
-            key = { items[it].id },
+            key = { items[it].key },
             modifier = Modifier.fillMaxSize()
         ) { p ->
             ZoomImage(items[p], onZoom = { zoomed = it }, onTap = { chrome = !chrome })
@@ -359,7 +458,7 @@ fun Viewer(
                 Column(Modifier.weight(1f)) {
                     Text(cur.name, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(
-                        "${cur.album} • ${pager.currentPage + 1}/${items.size} • ${cur.size / 1024} KB",
+                        "${cur.album} • ${pager.currentPage + 1}/${items.size}",
                         color = Color.LightGray, style = MaterialTheme.typography.bodySmall
                     )
                 }
@@ -371,6 +470,12 @@ fun Viewer(
             ) {
                 if (!inTrash) IconButton({ onShare(cur) }) {
                     Icon(Icons.Default.Share, "Share", tint = Color.White)
+                }
+                if (!inTrash) IconButton({ onEdit(cur) }) {
+                    Icon(Icons.Default.Edit, "Edit", tint = Color.White)
+                }
+                IconButton({ onInfo(cur) }) {
+                    Icon(Icons.Default.Info, "Details", tint = Color.White)
                 }
                 if (inTrash) IconButton({ onRestore(cur) }) {
                     Icon(Icons.Default.Restore, "Restore", tint = Color.White)
@@ -414,7 +519,6 @@ fun ZoomImage(img: Img, onZoom: (Boolean) -> Unit, onTap: () -> Unit) {
                 )
             }
             .pointerInput(Unit) {
-                // Only handle pinch, or pan while zoomed -> single-finger swipe still pages the pager
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
                     do {
@@ -437,14 +541,20 @@ fun ZoomImage(img: Img, onZoom: (Boolean) -> Unit, onTap: () -> Unit) {
 
 /* ------------------------------------------------------------------ */
 
-fun share(ctx: Context, uris: List<Uri>) {
-    if (uris.isEmpty()) return
+fun share(ctx: Context, items: List<Img>) {
+    if (items.isEmpty()) return
+    val uris = items.map { it.uri }
+    val mime = when {
+        items.all { it.isVideo } -> "video/*"
+        items.none { it.isVideo } -> "image/*"
+        else -> "*/*"
+    }
     val i = if (uris.size == 1)
         Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_STREAM, uris[0])
     else
         Intent(Intent.ACTION_SEND_MULTIPLE)
             .putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
-    i.type = "image/*"
+    i.type = mime
     i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     ctx.startActivity(Intent.createChooser(i, "Share"))
 }
